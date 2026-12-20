@@ -50,16 +50,29 @@
   .gauge { position:relative; height:10px; border-radius:5px; margin:8px 0 2px; background:linear-gradient(90deg,#c9cfe0,#eceef4 50%,#c9cfe0); }
   .gauge s { position:absolute; top:-4px; width:4px; height:18px; margin-left:-2px; background:var(--ink); border-radius:2px; text-decoration:none; }
   .gscale { display:flex; justify-content:space-between; font-size:11px; color:var(--muted); }
+  .peso { font-size:26px; font-weight:bold; color:var(--navy); margin-top:6px; }
+  .peso small { font-size:12px; font-weight:normal; color:var(--muted); margin-left:6px; }
+  .reading { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  .call { font-size:30px; font-weight:bold; padding:6px 22px; border-radius:12px; }
+  .call.Buy { background:#2e9e5b; color:#fff; }
+  .call.Sell { background:#c92a2a; color:#fff; }
+  .call.Hold { background:#FFC72C; color:#001E62; }
+  .advice { font-size:15px; line-height:1.4; margin-top:10px; }
+  .reasons { margin:10px 0 0; padding-left:20px; font-size:14px; line-height:1.45; }
+  .reasons li { margin-bottom:5px; }
+  .nfa2 { font-size:12px; color:var(--muted); margin-top:10px; }
+  .credit { color:var(--navy); font-weight:bold; }
   footer { text-align:center; font-size:12px; color:#7a8090; padding:8px 16px 28px; line-height:1.5; }
 </style>
 </head>
 <body>
 <header>
   <h1>XRP Price Monitor</h1>
-  <p>XRP in US dollars, with trend and market indicators. Information only, not financial advice.</p>
+  <p>XRP in US dollars and Philippine pesos, with trend and market indicators. Information only, not financial advice.</p>
 </header>
 <main>
   <div class="card" id="now">Loading...</div>
+  <div class="card" id="read" style="display:none"></div>
   <div class="card">
     <div class="tabs" id="tabs"></div>
     <div class="legend" id="legend"></div>
@@ -112,6 +125,53 @@ function bandSeries(v, n = 20, k = 2) {
     return [m - k * sd, m, m + k * sd];
   });
 }
+function emaSeries(v, n) {
+  const out = new Array(v.length).fill(null); if (v.length < n) return out;
+  const k = 2 / (n + 1); let e = v.slice(0, n).reduce((a, b) => a + b, 0) / n; out[n-1] = e;
+  for (let i = n; i < v.length; i++) { e = v[i] * k + e * (1 - k); out[i] = e; }
+  return out;
+}
+function macdSeries(v) {
+  const f = emaSeries(v, 12), s = emaSeries(v, 26), line = v.map((_, i) => f[i] != null && s[i] != null ? f[i] - s[i] : null);
+  const start = line.findIndex(x => x != null); if (start < 0) return null;
+  const sg = emaSeries(line.slice(start), 9), sig = line.map((_, i) => i < start ? null : sg[i - start]);
+  return {line, sig, hist: line.map((x, i) => x != null && sig[i] != null ? x - sig[i] : null)};
+}
+// Buy / Hold / Sell, same rules as reading() in xrp_check.py. Information only.
+function reading(P, I, buy, levels) {
+  const items = [], crossed = levels.filter(lv => P >= lv);
+  if (crossed.length) items.push([-2 - crossed.length, `XRP is ${usd(P)}, at or above your ${usd2(Math.max(...crossed))} sell level.`]);
+  else if (buy != null && P <= buy) items.push([2, `XRP is ${usd(P)}, below your ${usd2(buy)} buy price.`]);
+  if (I.rsi != null && I.rsi < 30) items.push([1, `RSI is ${I.rsi.toFixed(0)}, oversold. The price fell fast and often bounces from here.`]);
+  else if (I.rsi != null && I.rsi > 70) items.push([-1, `RSI is ${I.rsi.toFixed(0)}, overbought. The price rose fast and often cools off.`]);
+  if (I.bb) {
+    if (P <= I.bb[0]) items.push([1, "The price is at the bottom of its usual 20-day range."]);
+    else if (P >= I.bb[2]) items.push([-1, "The price is at the top of its usual 20-day range."]);
+  }
+  if (I.fng != null && I.fng <= 25) items.push([1, `Market mood is ${I.fngLabel} (${I.fng} of 100). Deep fear has often come near price lows.`]);
+  else if (I.fng != null && I.fng >= 75) items.push([-1, `Market mood is ${I.fngLabel} (${I.fng} of 100). Strong greed has often come near price highs.`]);
+  if (I.hist != null && I.hist5 != null) {
+    if (I.hist > 0 && I.hist > I.hist5) items.push([1, "MACD is positive and rising. Buying strength is growing."]);
+    else if (I.hist < 0 && I.hist < I.hist5) items.push([-1, "MACD is negative and falling. Selling pressure is still growing."]);
+  }
+  const score = items.reduce((a, x) => a + x[0], 0);
+  const call = crossed.length ? "Sell" : score >= 2 ? "Buy" : score <= -2 ? "Sell" : "Hold";
+  const reasons = items.slice().sort((a, b) => Math.abs(b[0]) - Math.abs(a[0])).slice(0, 3).map(x => x[1]);
+  if (I.ma200 != null) reasons.push(P < I.ma200
+    ? `Caution: the price is below its 200-day average (${usd(I.ma200)}), so the long-term trend is still down.`
+    : `The price is above its 200-day average (${usd(I.ma200)}), so the long-term trend is up.`);
+  if (!items.length) reasons.unshift("No indicator gives a strong signal right now.");
+  let advice;
+  if (call === "Sell" && crossed.length) advice = crossed.length < levels.length
+    ? `XRP has reached ${crossed.length === 1 ? "your first sell level" : "another of your sell levels"}. Selling part of your XRP now, and more at ${levels.filter(lv => P < lv).map(usd2).join(" and ")}, spreads the risk.`
+    : "XRP is above all your sell levels. This is the zone you planned to take profit.";
+  else if (call === "Sell") advice = "Several indicators point down. Taking some profit or waiting before buying more is reasonable.";
+  else if (call === "Buy") advice = I.ma200 != null && P < I.ma200
+    ? "The long-term trend is still down, so buying in small amounts over several weeks is safer than buying all at once."
+    : "The indicators support buying.";
+  else advice = "No strong signal either way. Waiting is reasonable.";
+  return {call, score, reasons: reasons.slice(0, 4), advice};
+}
 function decideZone(p, buy, sell, prev) {
   if (prev === "buy" && p <= buy * 1.01) return "buy";
   if (prev === "sell" && p >= sell * 0.99) return "sell";
@@ -130,6 +190,26 @@ Promise.all([get("xrp_data.json"), get("xrp_daily.json").catch(() => null), get(
     ["Kraken", "https://api.kraken.com/0/public/Ticker?pair=XRPUSD", j => +Object.values(j.result)[0].c[0]],
     ["CoinGecko", "https://api.coingecko.com/api/v3/simple/price?ids=ripple&vs_currencies=usd", j => +j.ripple.usd],
   ];
+  const levels = Array.isArray(d.sell_levels) && d.sell_levels.length ? d.sell_levels : (hasLines ? [...new Set([d.sell, 2, 2.5, 3])].filter(x => x > d.buy).sort((a, b) => a - b) : [2, 2.5, 3]);
+  let fx = d.php_rate ? {rate: d.php_rate, source: d.php_rate_source, t: d.php_rate_time, saved: true} : null;
+  const FX = [
+    ["Coinbase", "https://api.coinbase.com/v2/exchange-rates?currency=USD", j => +j.data.rates.PHP],
+    ["ExchangeRate-API", "https://open.er-api.com/v6/latest/USD", j => +j.rates.PHP],
+    ["Frankfurter", "https://api.frankfurter.app/latest?from=USD&to=PHP", j => +j.rates.PHP],
+  ];
+  async function fetchRate() {
+    for (const [name, url, parse] of FX) {
+      try {
+        const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 8000);
+        const r = await fetch(url, {cache:"no-store", signal:ctl.signal}); clearTimeout(timer);
+        if (!r.ok) continue;
+        const v = parse(await r.json());
+        if (v > 30 && v < 150) return {rate:v, source:name, t:Date.now()/1000};
+      } catch (e) {}
+    }
+    return null;
+  }
+  const php = v => "₱" + v.toLocaleString("en-PH", {minimumFractionDigits:2, maximumFractionDigits:2});
   async function fetchLive() {
     for (const [name, url, parse] of SRC) {
       try {
@@ -154,7 +234,7 @@ Promise.all([get("xrp_data.json"), get("xrp_daily.json").catch(() => null), get(
       else if (last && last.k < today) rows.push({k: today, t: Date.parse(today + "T00:00:00Z")/1000, o: P, h: P, l: P, c: P});
     }
     const c = rows.map(r => r.c);
-    return {rows, c, ma50: smaSeries(c, 50), ma200: smaSeries(c, 200), rsi: rsiSeries(c), bb: bandSeries(c)};
+    return {rows, c, ma20: smaSeries(c, 20), ma50: smaSeries(c, 50), ma200: smaSeries(c, 200), rsi: rsiSeries(c), bb: bandSeries(c), macd: c.length >= 40 ? macdSeries(c) : null};
   }
 
   function rangeOf(name, D) {
@@ -271,10 +351,33 @@ Promise.all([get("xrp_data.json"), get("xrp_daily.json").catch(() => null), get(
   // ---------- indicators card ----------
   const chip = (lean, text) => `<span class="chip ${lean}">${text || (lean === "buy" ? "Leans buy" : lean === "sell" ? "Leans sell" : "Neutral")}</span>`;
   function indicators(P, D) {
-    const out = {leans: {}, html: ""};
+    const out = {leans: {}, html: "", vals: {}};
     if (!D || D.rows.length < 30) { out.html = `<div class="sub">Indicators appear once enough daily history is saved.</div>`; return out; }
-    const L = D.rows.length - 1, ma50 = D.ma50[L], ma200 = D.ma200[L], r = D.rsi[L], b = D.bb[L];
+    const L = D.rows.length - 1, ma50 = D.ma50[L], ma200 = D.ma200[L], r = D.rsi[L], b = D.bb[L], ma20 = D.ma20[L];
+    const M = D.macd, hist = M ? M.hist[L] : null, hist5 = M && L >= 5 ? M.hist[L-5] : null;
+    Object.assign(out.vals, {rsi: r, bb: b, ma200, hist, hist5});
     let h = "";
+    // price changes
+    {
+      const now = Date.now() / 1000; let ref = null, best = 3 * 3600;
+      (d.points || []).forEach(([t, v]) => { const dt = Math.abs(now - 86400 - t); if (dt <= best) { best = dt; ref = v; } });
+      if (ref == null && L >= 1) ref = D.c[L-1];
+      const c24 = pctChg(P, ref), c7 = L >= 7 ? pctChg(P, D.c[L-7]) : null, c30 = L >= 30 ? pctChg(P, D.c[L-30]) : null;
+      const tone = v => v == null ? "" : `<b style="color:${v >= 0 ? "#1d6b3d" : "#9b1c1c"}">${sgn(v)}</b>`;
+      const lean = c7 == null ? "neutral" : c7 >= 0 ? "up" : "down";
+      h += row("Price change", chip(lean, c7 == null ? "No data" : c7 >= 0 ? "↑ Up this week" : "↓ Down this week"),
+        [c24 != null ? `24 hours ${tone(c24)}` : "", c7 != null ? `7 days ${tone(c7)}` : "", c30 != null ? `30 days ${tone(c30)}` : ""].filter(Boolean).join(" · "),
+        "How much the price moved over the last day, week and month.");
+    }
+    // moving averages
+    {
+      const list = [[20, ma20], [50, ma50], [200, ma200]].filter(x => x[1] != null);
+      const above = list.filter(x => P >= x[1]).length;
+      if (list.length) h += row("Moving averages (20, 50, 200 days)",
+        chip(above === list.length ? "up" : above === 0 ? "down" : "neutral", `Above ${above} of ${list.length}`),
+        list.map(([n, v]) => `${n}-day ${usd(v)} (${P >= v ? "above" : "below"})`).join(" · "),
+        "The average price over 20, 50 and 200 days. Above all three is strong; below all three is weak. The 20-day shows the short-term trend.");
+    }
     if (ma200 != null) {
       const up = P >= ma200, dist = (P / ma200 - 1) * 100;
       h += row("Trend (200-day average)", chip(up ? "up" : "down", up ? "↑ Uptrend" : "↓ Downtrend"),
@@ -292,6 +395,14 @@ Promise.all([get("xrp_data.json"), get("xrp_daily.json").catch(() => null), get(
       const lean = r < 30 ? "buy" : r > 70 ? "sell" : "neutral"; out.leans.rsi = lean;
       h += row("RSI (14-day)", chip(lean), `RSI is ${r.toFixed(0)}${r < 30 ? ", oversold" : r > 70 ? ", overbought" : ", in the normal range"}.`,
         "Measures how fast the price has moved, from 0 to 100. Below 30 means it fell fast (oversold); above 70 means it rose fast (overbought).");
+    }
+    if (M && hist != null && M.line[L] != null) {
+      const rising = hist5 != null && hist > hist5, lean = hist > 0 && rising ? "buy" : hist < 0 && hist5 != null && hist < hist5 ? "sell" : "neutral";
+      let crossDay = null;
+      for (let i = L; i > Math.max(0, L - 30); i--) { const a = M.hist[i-1]; if (a == null) break; if ((a >= 0) !== (M.hist[i] >= 0)) { crossDay = D.rows[i].t; break; } }
+      h += row("MACD (12, 26, 9)", chip(lean, hist > 0 ? (rising ? "↑ Momentum up" : "Momentum up, slowing") : (rising ? "Momentum down, easing" : "↓ Momentum down")),
+        `MACD line ${M.line[L].toFixed(4)}, signal ${M.sig[L].toFixed(4)}. The MACD is ${hist > 0 ? "above" : "below"} its signal line` + (crossDay ? ` since ${mdy(crossDay, {month:"short", day:"numeric"})}.` : "."),
+        "Compares a fast and a slow average to show momentum. Above the signal line means buying strength; below means selling pressure.");
     }
     if (b) {
       const lean = P <= b[0] ? "buy" : P >= b[2] ? "sell" : "neutral"; out.leans.bands = lean;
@@ -315,11 +426,25 @@ Promise.all([get("xrp_data.json"), get("xrp_daily.json").catch(() => null), get(
       const fk = Object.keys(market.fng).sort();
       if (fk.length) {
         const [v, label] = market.fng[fk[fk.length-1]], wk = fk.length >= 8 ? market.fng[fk[fk.length-8]][0] : null;
-        const lean = v <= 25 ? "buy" : v >= 75 ? "sell" : "neutral"; out.leans.fng = lean;
+        const lean = v <= 25 ? "buy" : v >= 75 ? "sell" : "neutral"; out.leans.fng = lean; out.vals.fng = v; out.vals.fngLabel = label;
         h += row("Fear and Greed Index", chip(lean), `${v} out of 100, ${label}.` + (wk != null ? ` A week ago: ${wk}.` : ""),
           "Daily mood of the whole crypto market. Extreme fear has often come near price lows, extreme greed near highs.",
           `<div class="gauge"><s style="left:${v}%"></s></div><div class="gscale"><span>0 Extreme fear</span><span>100 Extreme greed</span></div>`);
       }
+    }
+    {
+      const yr = D.rows.slice(-365), lo = Math.min(...yr.map(x => x.l)), hi = Math.max(...yr.map(x => x.h)), pos = (P - lo) / Math.max(1e-9, hi - lo) * 100;
+      h += row("1-year range", chip(pos < 25 ? "buy" : pos > 75 ? "sell" : "neutral", pos < 25 ? "Near the low" : pos > 75 ? "Near the high" : "Middle"),
+        `Low ${usd(lo)}, high ${usd(hi)}. The price is ${pos.toFixed(0)}% of the way from the low to the high.`,
+        "Shows where today's price sits within the past year.",
+        `<div class="gauge"><s style="left:${Math.max(0, Math.min(100, pos))}%"></s></div><div class="gscale"><span>1-year low</span><span>1-year high</span></div>`);
+    }
+    if (hasLines) {
+      const parts = [P <= d.buy ? `${((1 - P / d.buy) * 100).toFixed(1)}% below your ${usd2(d.buy)} buy price` : `${((P / d.buy - 1) * 100).toFixed(1)}% above your ${usd2(d.buy)} buy price`];
+      levels.forEach(lv => parts.push(P >= lv ? `${usd2(lv)} sell level reached` : `needs ${((lv / P - 1) * 100).toFixed(0)}% to reach ${usd2(lv)}`));
+      h += row("Your price levels", chip(P <= d.buy ? "buy" : P >= levels[0] ? "sell" : "neutral", P <= d.buy ? "In buy zone" : P >= levels[0] ? "In sell zone" : "Between"),
+        parts.join(" · ") + ".",
+        `Your buy price and sell levels (${levels.map(usd2).join(", ")}), and how far the price is from each.`);
     }
     out.html = h;
     return out;
@@ -351,9 +476,9 @@ Promise.all([get("xrp_data.json"), get("xrp_daily.json").catch(() => null), get(
     const hi = Math.max(R.hi, P), lo = Math.min(R.lo, P), chg = (P - R.start) / R.start * 100, up = chg >= 0;
     document.getElementById("now").innerHTML =
       `<div class="price">${usd(P)}</div>
+       ${fx ? `<div class="peso">${php(P * fx.rate)}<small>at ${php(fx.rate)} per US dollar${fx.saved ? ", saved rate" : ""} (${fx.source})</small></div>` : ""}
        <span class="zone" style="background:${z[1]};color:${z[2]}">${z[0]}</span><span class="nfa">NFA: not financial advice</span>
        ${lineText ? `<div class="sub" style="color:#1b1f2a;font-size:14px">${lineText}</div>` : ""}
-       ${verdict ? `<div class="verdict">${verdict}</div>` : ""}
        <div class="row"><div>${name} change<b style="color:${up?'#1d6b3d':'#9b1c1c'}">${up?'+':''}${chg.toFixed(2)}%</b></div>
        <div>${name} low<b>${usd(lo)}</b></div><div>${name} high<b>${usd(hi)}</b></div></div>
        <div class="sub">${live ? `Live price from ${live.source} at ${when(live.t)} PHT.` : `Last saved check at ${when(d.updated)} PHT. Live price not available right now.`}
@@ -364,6 +489,17 @@ Promise.all([get("xrp_data.json"), get("xrp_daily.json").catch(() => null), get(
     wireHover(R, G); legend(R);
     document.getElementById("note").textContent = R.note;
     document.getElementById("inds").innerHTML = I.html;
+    const rc = document.getElementById("read");
+    if (D && D.rows.length >= 30) {
+      const Rd = reading(P, I.vals, hasLines ? d.buy : null, levels);
+      rc.style.display = "";
+      rc.innerHTML = `<h2>Reading for today</h2>
+        <div class="reading"><span class="call ${Rd.call}">${Rd.call}</span>
+        <span class="sub" style="margin:0">Based on your price levels and the indicators below.</span></div>
+        <div class="advice">${Rd.advice}</div>
+        <ul class="reasons">${Rd.reasons.map(t => `<li>${t}</li>`).join("")}</ul>
+        <div class="nfa2">Not financial advice. For your own decision.</div>`;
+    } else rc.style.display = "none";
     [...document.querySelectorAll("#tabs button")].forEach(b => b.classList.toggle("on", b.textContent === name));
   }
 
@@ -371,10 +507,11 @@ Promise.all([get("xrp_data.json"), get("xrp_daily.json").catch(() => null), get(
   ["7D", "30D", "1Y"].forEach(n => { if (!rangeOf(n, D0)) return;
     const b = document.createElement("button"); b.textContent = n; b.onclick = () => show(n); tabs.appendChild(b); });
   show("7D");
-  const refresh = async () => { const l = await fetchLive(); if (l) live = l; show(cur); };
+  const refresh = async () => { const [l, f] = await Promise.all([fetchLive(), fetchRate()]); if (l) live = l; if (f) fx = f; show(cur); };
   refresh(); setInterval(refresh, 30000);
   document.getElementById("foot").innerHTML = "Updated " + new Date(d.updated*1000).toLocaleString("en-PH",{timeZone:"Asia/Manila"}) +
-    " PHT.<br>Information only. Not financial advice (NFA). Indicators describe past prices and do not predict the future.";
+    " PHT.<br>Information only. Not financial advice (NFA). Indicators describe past prices and do not predict the future." +
+    '<br><span class="credit">Developed by Rev. Dr. Francis Neil G. Jalando-on with Claude Duet</span>';
 }).catch(e => document.getElementById("now").textContent = "No data yet. It appears after the first check runs. (" + e + ")");
 </script>
 </body>

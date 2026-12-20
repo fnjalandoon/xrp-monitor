@@ -5,11 +5,13 @@ gives a notable signal.
 Settings (GitHub repo Variables / Secrets):
   XRP_BUY_BELOW         alert when price is at or below this (USD), default 1.00
   XRP_SELL_ABOVE        alert when price is at or above this (USD), default 2.00
+  XRP_SELL_LEVELS       your sell levels for the Buy/Hold/Sell reading, default "2,2.5,3"
   NTFY_TOPIC            your private ntfy.sh topic name (Secret). No topic = no alerts sent.
   XRP_INDICATOR_ALERTS  set to "0" to turn off indicator alerts (RSI, 200-day average,
                         50/200 cross, Fear and Greed). Buy and sell zone alerts stay on.
   XRP_TEST_NOTIFY       set to "1" to send a test notification and change nothing else.
   XRP_MOCK_PRICE        testing only: use this price instead of calling an exchange.
+  XRP_MOCK_PHP_RATE     testing only: use this US dollar to peso rate.
 
 The buy and sell prices are written to xrp_data.json so the web page can draw them
 on the chart. The topic is never written to any file.
@@ -60,6 +62,32 @@ def fetch_price():
         except Exception as e:  # try the next source
             errors.append(f"{name}: {e}")
     raise RuntimeError("No price source worked: " + "; ".join(errors))
+
+
+def fetch_php_rate():
+    """US dollar to Philippine peso rate. Several free sources, no key needed."""
+    mock = os.environ.get("XRP_MOCK_PHP_RATE")
+    if mock:
+        return float(mock), "mock"
+    sources = [
+        ("Coinbase", "https://api.coinbase.com/v2/exchange-rates?currency=USD",
+         lambda d: float(d["data"]["rates"]["PHP"])),
+        ("ExchangeRate-API", "https://open.er-api.com/v6/latest/USD",
+         lambda d: float(d["rates"]["PHP"])),
+        ("Frankfurter", "https://api.frankfurter.app/latest?from=USD&to=PHP",
+         lambda d: float(d["rates"]["PHP"])),
+        ("CoinGecko", "https://api.coingecko.com/api/v3/simple/price?ids=ripple&vs_currencies=usd,php",
+         lambda d: float(d["ripple"]["php"]) / float(d["ripple"]["usd"])),
+    ]
+    for name, url, parse in sources:
+        try:
+            r = parse(http_json(url))
+            if 30 < r < 150:
+                return r, name
+            print(f"Peso rate from {name} looks wrong: {r}")
+        except Exception as e:
+            print(f"Peso rate from {name} failed: {e}")
+    return None, None
 
 
 def utc_day(ts):
@@ -161,6 +189,32 @@ def rsi(v, n=14):
     return 100 - 100 / (1 + ag / al)
 
 
+def ema_series(v, n):
+    """Exponential moving average, started from the simple average of the first n values."""
+    out = [None] * len(v)
+    if len(v) < n:
+        return out
+    k = 2 / (n + 1)
+    e = sum(v[:n]) / n
+    out[n - 1] = e
+    for i in range(n, len(v)):
+        e = v[i] * k + e * (1 - k)
+        out[i] = e
+    return out
+
+
+def macd(v, fast=12, slow=26, sig=9):
+    """MACD line, signal line, histogram, and the histogram a few days back."""
+    ef, es = ema_series(v, fast), ema_series(v, slow)
+    line = [a - b for a, b in zip(ef, es) if a is not None and b is not None]
+    if len(line) < sig + 5:
+        return None
+    sg = ema_series(line, sig)
+    hist = [a - b for a, b in zip(line, sg) if b is not None]
+    return {"macd": line[-1], "macd_signal": sg[-1], "macd_hist": hist[-1],
+            "macd_hist_prev": hist[-2], "macd_hist_5": hist[-6]}
+
+
 def bollinger(v, n=20, k=2):
     if len(v) < n:
         return None
@@ -179,7 +233,8 @@ def indicators(daily, market, price):
     if closes:
         closes[-1] = round(price, 4)
     done = closes[:-1]  # completed UTC days only, used for crossing signals
-    ind = {"rsi": rsi(closes), "ma50": sma(closes, 50), "ma200": sma(closes, 200),
+    ind = {"rsi": rsi(closes), "ma20": sma(closes, 20), "ma50": sma(closes, 50),
+           "ma200": sma(closes, 200),
            "done_close": done[-1] if done else None,
            "done_ma50": sma(done, 50), "done_ma200": sma(done, 200)}
     bb = bollinger(closes)
@@ -187,6 +242,12 @@ def indicators(daily, market, price):
         ind["bb_lo"], ind["bb_mid"], ind["bb_hi"] = bb
     ind["xrp_7d"] = pct(price, closes[-8]) if len(closes) >= 8 else None
     ind["xrp_30d"] = pct(price, closes[-31]) if len(closes) >= 31 else None
+    m = macd(closes)
+    if m:
+        ind.update(m)
+    last365 = closes[-365:]
+    if len(last365) >= 30:
+        ind["low_1y"], ind["high_1y"] = min(last365), max(last365)
     b = [c for _, c in sorted(market.get("btc", {}).items())]
     ind["btc_7d"] = pct(b[-1], b[-8]) if len(b) >= 8 else None
     ind["btc_30d"] = pct(b[-1], b[-31]) if len(b) >= 31 else None
@@ -206,12 +267,72 @@ def indicators(daily, market, price):
     ind["lean_buy"] = sum(1 for x in leans.values() if x == "buy")
     ind["lean_sell"] = sum(1 for x in leans.values() if x == "sell")
     ind["lean_total"] = len(leans)
-    return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in ind.items()}
+    return {k: (round(v, 6 if k.startswith("macd") else 4) if isinstance(v, float) else v)
+            for k, v in ind.items()}
+
+
+def reading(ind, price, buy, sell_levels):
+    """Buy / Hold / Sell from the price levels you set and the indicators.
+    The web page uses the same rules. Information only, not financial advice."""
+    items = []  # (score, reason)
+    crossed = [lv for lv in sell_levels if price >= lv]
+    if crossed:
+        lv = max(crossed)
+        items.append((-2 - len(crossed),
+                      f"XRP is ${price:.4f}, at or above your ${lv:.2f} sell level."))
+    elif price <= buy:
+        items.append((2, f"XRP is ${price:.4f}, below your ${buy:.2f} buy price."))
+    r = ind.get("rsi")
+    if r is not None and r < 30:
+        items.append((1, f"RSI is {r:.0f}, oversold. The price fell fast and often bounces from here."))
+    elif r is not None and r > 70:
+        items.append((-1, f"RSI is {r:.0f}, overbought. The price rose fast and often cools off."))
+    if ind.get("bb_lo") is not None:
+        if price <= ind["bb_lo"]:
+            items.append((1, "The price is at the bottom of its usual 20-day range."))
+        elif price >= ind["bb_hi"]:
+            items.append((-1, "The price is at the top of its usual 20-day range."))
+    f = ind.get("fng")
+    if f is not None and f <= 25:
+        items.append((1, f"Market mood is {ind.get('fng_label', 'fear')} ({f} of 100). "
+                         "Deep fear has often come near price lows."))
+    elif f is not None and f >= 75:
+        items.append((-1, f"Market mood is {ind.get('fng_label', 'greed')} ({f} of 100). "
+                          "Strong greed has often come near price highs."))
+    h, h5 = ind.get("macd_hist"), ind.get("macd_hist_5")
+    if h is not None and h5 is not None:
+        if h > 0 and h > h5:
+            items.append((1, "MACD is positive and rising. Buying strength is growing."))
+        elif h < 0 and h < h5:
+            items.append((-1, "MACD is negative and falling. Selling pressure is still growing."))
+    score = sum(x for x, _ in items)
+    if crossed:
+        call = "Sell"
+    elif score >= 2:
+        call = "Buy"
+    elif score <= -2:
+        call = "Sell"
+    else:
+        call = "Hold"
+    reasons = [t for _, t in sorted(items, key=lambda x: -abs(x[0]))][:3]
+    ma200 = ind.get("ma200")
+    if ma200:
+        if price < ma200:
+            reasons.append(f"Caution: the price is below its 200-day average (${ma200:.4f}), "
+                           "so the long-term trend is still down.")
+        else:
+            reasons.append(f"The price is above its 200-day average (${ma200:.4f}), "
+                           "so the long-term trend is up.")
+    if not items:
+        reasons.insert(0, "No indicator gives a strong signal right now.")
+    return {"call": call, "score": score, "reasons": reasons[:4]}
 
 
 def summary_text(ind, price):
     """One short paragraph for push messages."""
     parts = []
+    if ind.get("reading"):
+        parts.append(f"Reading: {ind['reading']['call']}")
     if ind.get("rsi") is not None:
         r = ind["rsi"]
         parts.append(f"RSI {r:.0f}" + (" (oversold)" if r < 30 else " (overbought)" if r > 70 else ""))
@@ -311,6 +432,12 @@ def safe_notify(topic, title, message, **kw):
 def main():
     buy = float(os.environ.get("XRP_BUY_BELOW") or 1.00)
     sell = float(os.environ.get("XRP_SELL_ABOVE") or 2.00)
+    try:
+        levels = [float(x) for x in (os.environ.get("XRP_SELL_LEVELS") or "2,2.5,3").split(",") if x.strip()]
+    except ValueError:
+        print("XRP_SELL_LEVELS is not a list of numbers, using 2, 2.50 and 3.")
+        levels = [2.0, 2.5, 3.0]
+    sell_levels = sorted(set(round(x, 4) for x in levels + [sell] if x > buy))
     topic = (os.environ.get("NTFY_TOPIC") or "").strip()
     ind_alerts = os.environ.get("XRP_INDICATOR_ALERTS", "1").strip() != "0"
     if buy >= sell:
@@ -333,6 +460,18 @@ def main():
     data = json.loads(DATA.read_text()) if DATA.exists() else {"points": []}
     now = int(time.time())
 
+    # Peso value. If every source fails, keep the last rate that worked.
+    rate, rate_src = fetch_php_rate()
+    if rate:
+        data.update({"php_rate": round(rate, 4), "php_rate_source": rate_src, "php_rate_time": now})
+    elif data.get("php_rate"):
+        print("Using the last saved peso rate.")
+    rate = data.get("php_rate")
+    php = round(price * rate, 2) if rate else None
+    peso = f" (₱{php:,.2f})" if php else ""
+    if php:
+        print(f"XRP ₱{php:,.2f} at {rate:.4f} pesos per dollar")
+
     # History and indicators first, so alerts can include them. Never let these block alerts.
     ind = {}
     try:
@@ -350,6 +489,17 @@ def main():
             ind = indicators(daily, market, price)
     except Exception as e:
         print("Indicator calculation failed:", e)
+    try:  # 24-hour change from the saved checks, else from yesterday's close
+        old = [p for p in data.get("points", []) if abs(now - 86400 - p[0]) <= 3 * 3600]
+        if old:
+            ref = min(old, key=lambda p: abs(now - 86400 - p[0]))[1]
+            ind["xrp_24h"] = round(pct(price, ref), 4)
+        elif ind.get("done_close"):
+            ind["xrp_24h"] = round(pct(price, ind["done_close"]), 4)
+        ind["reading"] = reading(ind, price, buy, sell_levels)
+        print("Reading:", ind["reading"]["call"], "| " + " | ".join(ind["reading"]["reasons"]))
+    except Exception as e:
+        print("Reading failed:", e)
     summary = summary_text(ind, price) if ind else "Not financial advice."
     print("Indicators:", summary)
 
@@ -364,11 +514,11 @@ def main():
         else:
             if zone == "buy":
                 title = f"XRP buying opportunity: ${price:.4f}"
-                msg = f"XRP is ${price:.4f} ({source}), at or below your buy price of ${buy:.2f}."
+                msg = f"XRP is ${price:.4f}{peso} ({source}), at or below your buy price of ${buy:.2f}."
                 tags = "chart_with_downwards_trend,moneybag"
             else:
                 title = f"XRP selling opportunity: ${price:.4f}"
-                msg = f"XRP is ${price:.4f} ({source}), at or above your sell price of ${sell:.2f}."
+                msg = f"XRP is ${price:.4f}{peso} ({source}), at or above your sell price of ${sell:.2f}."
                 tags = "chart_with_upwards_trend,moneybag"
             if safe_notify(topic, title, msg + "\n" + summary, tags=tags):
                 alerted = zone
@@ -384,7 +534,7 @@ def main():
         for key, state, title, msg in events:
             if not ind_alerts:
                 continue
-            if topic and safe_notify(topic, title, f"{msg}\nXRP ${price:.4f}. {summary}",
+            if topic and safe_notify(topic, title, f"{msg}\nXRP ${price:.4f}{peso}. {summary}",
                                      priority="default", tags="bar_chart"):
                 print("Indicator alert sent:", title)
             else:
@@ -396,6 +546,7 @@ def main():
     data["points"].append([now, round(price, 4)])
     data.update({"price": round(price, 4), "source": source, "zone": zone,
                  "alerted_zone": alerted, "updated": now, "buy": buy, "sell": sell,
+                 "sell_levels": sell_levels, "price_php": php,
                  "ind": ind, "sig": sig})
     DATA.write_text(json.dumps(data, separators=(",", ":")))
     return 0
